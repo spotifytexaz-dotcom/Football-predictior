@@ -1,0 +1,135 @@
+name: Update predictions
+on:
+  workflow_dispatch:
+  push:
+  schedule:
+    - cron: "5 21,3 * * *"   # 00:05 and 06:05 Kenya time
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build the page
+        env:
+          FOOTBALL_API_KEY: ${{ secrets.FOOTBALL_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import html, json, math, os, time, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          KEY = os.environ["FOOTBALL_API_KEY"].strip()
+          EAT = timezone(timedelta(hours=3))
+          LEAGUES = {"PL": "Premier League", "CL": "Champions League", "PD": "La Liga",
+                     "SA": "Serie A", "BL1": "Bundesliga", "FL1": "Ligue 1", "ELC": "Championship"}
+
+          def fetch(code):
+              req = urllib.request.Request(
+                  f"https://api.football-data.org/v4/competitions/{code}/matches",
+                  headers={"X-Auth-Token": KEY})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.load(r)["matches"]
+
+          def predict(done, home, away):
+              n = len(done)
+              if n < 10:
+                  return None
+              avg_h = max(sum(h for _, _, h, _ in done) / n, 0.1)
+              avg_a = max(sum(a for _, _, _, a in done) / n, 0.1)
+
+              def rate(goals, avg):
+                  # 5 "average" games are added so a few results can't swing it too far
+                  return (sum(goals) + 5 * avg) / ((len(goals) + 5) * avg)
+
+              hs = [m for m in done if m[0] == home]
+              aw = [m for m in done if m[1] == away]
+              xh = avg_h * rate([m[2] for m in hs], avg_h) * rate([m[2] for m in aw], avg_h)
+              xa = avg_a * rate([m[3] for m in aw], avg_a) * rate([m[3] for m in hs], avg_a)
+              pois = lambda k, x: math.exp(-x) * x ** k / math.factorial(k)
+              grid = {(i, j): pois(i, xh) * pois(j, xa) for i in range(11) for j in range(11)}
+              total = sum(grid.values())
+              win = sum(p for (i, j), p in grid.items() if i > j) / total
+              draw = sum(p for (i, j), p in grid.items() if i == j) / total
+              return win, draw, 1 - win - draw, max(grid, key=grid.get)
+
+          now = datetime.now(EAT)
+          today = now.date()
+          tomorrow = today + timedelta(days=1)
+          games, upcoming, failed = [], [], []
+
+          for i, (code, league) in enumerate(LEAGUES.items()):
+              if i:
+                  time.sleep(7)  # free plan: 10 requests a minute
+              try:
+                  matches = fetch(code)
+              except Exception as e:
+                  print(league, "failed:", e)
+                  failed.append(league)
+                  continue
+              done = [(m["homeTeam"]["id"], m["awayTeam"]["id"],
+                       m["score"]["fullTime"]["home"], m["score"]["fullTime"]["away"])
+                      for m in matches
+                      if m["status"] == "FINISHED" and m["score"]["fullTime"]["home"] is not None]
+              for m in matches:
+                  h, a = m["homeTeam"], m["awayTeam"]
+                  if not h.get("name") or not a.get("name"):
+                      continue
+                  if m["status"] in ("POSTPONED", "CANCELLED", "SUSPENDED"):
+                      continue
+                  when = datetime.fromisoformat(m["utcDate"].replace("Z", "+00:00")).astimezone(EAT)
+                  if when.date() < today:
+                      continue
+                  item = (when, league, h["name"], a["name"], predict(done, h["id"], a["id"]))
+                  (games if when.date() <= tomorrow else upcoming).append(item)
+
+          if len(failed) == len(LEAGUES):
+              raise SystemExit("No data at all. Check the FOOTBALL_API_KEY secret.")
+
+          def card(g, show_date=False):
+              when, league, home, away, p = g
+              e = html.escape
+              t = when.strftime("%a %d %b, %H:%M" if show_date else "%H:%M")
+              if p:
+                  w, d, l, (x, y) = p
+                  body = (f"<p>Home {w:.0%} &middot; Draw {d:.0%} &middot; Away {l:.0%}</p>"
+                          f"<p>Likely score: <b>{x}-{y}</b></p>")
+              else:
+                  body = "<p>Not enough results yet to predict</p>"
+              return f"<div><small>{e(league)} &middot; {t}</small><h3>{e(home)} vs {e(away)}</h3>{body}</div>"
+
+          games.sort(key=lambda g: g[0])
+          upcoming.sort(key=lambda g: g[0])
+          out = ["<!doctype html><meta charset='utf-8'>",
+                 "<meta name='viewport' content='width=device-width,initial-scale=1'>",
+                 "<title>My Football Predictor</title>",
+                 "<style>body{font-family:sans-serif;background:#111;color:#eee;margin:0 auto;padding:16px;max-width:600px}"
+                 "div{background:#1e1e1e;border-radius:10px;padding:12px;margin:10px 0}h3{margin:6px 0}p{margin:4px 0}</style>",
+                 "<h1>My Football Predictor</h1>",
+                 f"<small>Updated {now:%d %b %H:%M} Kenya time</small>"]
+          for title, day in (("Today", today), ("Tomorrow", tomorrow)):
+              out.append(f"<h2>{title}</h2>")
+              day_games = [card(g) for g in games if g[0].date() == day]
+              out += day_games or ["<p>No games in these leagues.</p>"]
+          if not games and upcoming:
+              out.append("<h2>Next games</h2>")
+              out += [card(g, True) for g in upcoming[:15]]
+          if failed:
+              out.append(f"<p>Could not load: {', '.join(failed)}</p>")
+          out.append("<p><small>Estimates only, not betting advice. Data: football-data.org</small></p>")
+          os.makedirs("site", exist_ok=True)
+          open("site/index.html", "w", encoding="utf-8").write("\n".join(out))
+          PY
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5
